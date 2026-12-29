@@ -1,0 +1,228 @@
+# PayFlow design 01 — Customer registration and wallet creation
+
+**29 December 2026 · Implemented and tested locally**
+
+A successful registration creates one customer and one INR wallet with a balance of ₹0.00. Both rows commit together. If the wallet insert fails, the customer insert rolls back. The application accepts no opening balance from the caller.
+
+This document covers the first working API, from the local database setup through the rollback experiment. [The next milestone](#next-milestone) starts with the financial transaction model.
+
+## 1. System design
+
+PayFlow runs as one Spring Boot process on the host. PostgreSQL 17 runs in Docker Compose. Customer and wallet code live in separate feature packages but share one database and one transaction manager. That lets the registration service coordinate both writes with a local database transaction. A separate wallet service deployment would require a strategy for partial failures across processes.
+
+```mermaid
+flowchart LR
+    Client[Postman] -->|JSON over HTTP| MVC[Spring MVC and validation]
+    subgraph App[PayFlow · Java 21]
+        MVC --> Controller[CustomerController]
+        Controller --> Service[CustomerService]
+        Service --> CR[CustomerRepository]
+        Service --> WR[WalletRepository]
+        CR --> ORM[Hibernate and JDBC]
+        WR --> ORM
+        MVC -. exception resolution .-> Advice[GlobalExceptionHandler]
+    end
+    ORM --> DB[(PostgreSQL · payflow)]
+    Flyway[Flyway at startup] --> DB
+```
+
+The service owns the registration rule. The controller handles HTTP and delegates the work. PostgreSQL enforces constraints even when another client writes directly to the database. The IntelliJ database console is an independent client, useful for inspecting committed state.
+
+## 2. Local runtime and schema management
+
+| Component | Configuration and reason |
+|---|---|
+| [Maven build](../../pom.xml) | Spring Boot 4.2.1 with Java version, compiler source and target set to 21. Use JDK 21 for compilation, tests and the IntelliJ run configuration. |
+| [Compose](../../compose.yaml) | Service `db` exposes PostgreSQL 17 at `127.0.0.1:5432`. The named volume `postgres_data` retains data when the container is recreated. The health check uses `pg_isready`. |
+| [Spring configuration](../../src/main/resources/application.properties) | JDBC connects to `jdbc:postgresql://localhost:5432/payflow` as `payflow`. SQL logging is enabled for local inspection. |
+| Flyway | Reads `classpath:db/migrations` and records applied versions and checksums in `public.flyway_schema_history`. Strict migration naming is enabled. |
+| Hibernate | `ddl-auto=validate` checks mapped schema compatibility at startup. Flyway owns schema changes. Behavioural tests still need to check constraints and transaction outcomes. |
+
+### Startup problems resolved during setup
+
+- **IntelliJ reported Java 5.** The IDE had a stale nested Maven project reference and a duplicate module target. Its import log also showed a Maven injector failure. The local project was pointed at bundled Maven 3.9.9. The shared wrapper was left unchanged.
+- **Java 17 tried to run Java 21 bytecode.** IntelliJ had a separate runtime override for the application. Class file version 65 requires Java 21 or newer. Selecting the installed Java 21 runtime fixed startup.
+- **Flyway detected an invalid filename.** Renaming the source script left a stale `schema.sql` under `target/classes/db/migrations`. A clean build removes stale generated resources. The active migration uses a version prefix and double underscore. Future changes go in a new versioned migration.
+- **The SQL console appeared empty.** The user was `payflow`, but the connection selected the `postgres` database. Each database has its own `public` schema. Select `payflow` and open a fresh console.
+
+Verify the connection and migration history before debugging missing rows.
+
+```sql
+SELECT current_database(), current_schema(), current_user;
+
+SELECT version, script, installed_on, success
+FROM public.flyway_schema_history
+ORDER BY installed_rank;
+```
+
+The expected connection is `payflow / public / payflow`. V1 was applied successfully. Restarting with the same migration should leave its history entry unchanged.
+
+## 3. Persistence model
+
+[The V1 migration](../../src/main/resources/db/migrations/V1__create_customer_and_wallet.sql) creates the customer table first so the wallet foreign key can reference it.
+
+```mermaid
+erDiagram
+    CUSTOMER ||--o| WALLET : owns
+    CUSTOMER {
+        bigint id PK
+        varchar name
+        varchar email UK
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    WALLET {
+        bigint id PK
+        bigint customer_id FK,UK
+        decimal balance
+        timestamptz created_at
+        timestamptz updated_at
+    }
+```
+
+| Columns | PostgreSQL rules | Java mapping and rationale |
+|---|---|---|
+| Both IDs | `BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY` | Nullable Java `Long` before assignment, generated with `GenerationType.IDENTITY`. Each table has its own identity sequence. |
+| Customer name and email | Required `VARCHAR(100)`. Email is unique. | Strings. HTTP validation handles blank values and email format. V1 does not normalise email case. |
+| Wallet owner | Required, unique `BIGINT` referencing `customer(id)` | The wallet owns a unidirectional, mandatory `@OneToOne` association. The mapping requests lazy loading. Only the association writes `customer_id`. |
+| Wallet balance | Required `DECIMAL(19,2)`, default zero, check excludes negative amounts and `NaN` | `BigDecimal.ZERO` gives new wallets a valid initial value even when Hibernate explicitly supplies the column. The database default covers omitted columns. |
+| Both audit timestamps | Required `TIMESTAMPTZ` with `CURRENT_TIMESTAMP` defaults | Java `Instant`. Hibernate supplies creation and update timestamps for managed writes. A direct SQL update must set `updated_at` explicitly. |
+
+**Why the diagram allows zero wallets.** A foreign key prevents an orphan wallet. Uniqueness prevents a second wallet for the same customer. Neither forces a customer row to have a wallet. The service closes that gap for registrations by creating both rows atomically. A direct customer-only insert could bypass this rule. V1 also prevents deleting a customer while a wallet references it.
+
+**Why the balance check mentions NaN.** PostgreSQL treats `DECIMAL` and `NUMERIC` as equivalent. During schema testing, `NaN >= 0` evaluated to true. V1 excludes that value explicitly. A non-negative check alone cannot prevent lost updates during concurrent spending.
+
+## 4. HTTP contract
+
+**POST `/api/v1/customers/register`** · Content-Type `application/json`
+
+```json
+{
+  "name": "Aditi",
+  "email": "aditi@example.com"
+}
+```
+
+| Outcome | HTTP response |
+|---|---|
+| Customer and wallet committed | `201 Created` with an empty body. No IDs or Location header are returned. |
+| Blank name, blank email, invalid email format or a field longer than 100 characters | `400 Bad Request` through Spring MVC validation. |
+| Email already visible to the service lookup | `409 Conflict` through the custom exception handler. |
+| Unexpected persistence error | No dedicated mapping yet. An unhandled error can surface as HTTP 500. |
+
+Example duplicate response for the request above.
+
+```json
+{
+  "message": "Customer with email aditi@example.com already exists.",
+  "status": 409
+}
+```
+
+The [request record](../../src/main/java/com/project/payflow/customer/dto/CustomerRegistrationRequest.java) exposes only name and email. Both use `@NotBlank` and `@Size(max = 100)`. Email also uses `@Email`. The [controller](../../src/main/java/com/project/payflow/customer/CustomerController.java) uses `@RequestBody` for deserialisation and `@Valid` to trigger validation. It passes only those two values to the service. This prevents the client from setting IDs, timestamps or wallet balance through registration. Direct service calls bypass MVC validation.
+
+## 5. Registration sequence
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant M as Spring MVC and controller
+    participant S as Transactional CustomerService
+    participant D as PostgreSQL
+    C->>M: POST registration
+    alt Invalid request
+        M-->>C: 400
+    else Valid request
+        M->>S: registerCustomer(name, email)
+        S->>D: Begin transaction and look up email
+        alt Email already exists
+            S->>D: Roll back
+            S-->>M: CustomerAlreadyExistsException
+            M-->>C: 409 through controller advice
+        else New customer
+            S->>D: Insert customer
+            D-->>S: Generated customer ID
+            S->>D: Insert wallet with owner and zero balance
+            alt Both writes succeed
+                S->>D: Commit
+                S-->>M: Customer
+                M-->>C: 201 with empty body
+            else Wallet save fails
+                S->>D: Roll back
+                S-->>M: Propagate runtime exception
+                M-->>C: Error response
+            end
+        end
+    end
+```
+
+### Responsibilities and design decisions
+
+- [CustomerService](../../src/main/java/com/project/payflow/customer/CustomerService.java) creates a customer, checks the email, saves the customer and constructs a wallet using that same instance. It explicitly saves both entities. A newly generated customer ID needs no preliminary wallet lookup.
+- [Customer](../../src/main/java/com/project/payflow/customer/Customer.java) and [Wallet](../../src/main/java/com/project/payflow/wallet/Wallet.java) use private fields, protected JPA constructors and public business constructors. There are no public setters for IDs, ownership or balance. Hibernate accesses the fields directly.
+- [CustomerRepository](../../src/main/java/com/project/payflow/customer/CustomerRepository.java) and [WalletRepository](../../src/main/java/com/project/payflow/wallet/WalletRepository.java) extend `JpaRepository`. The email lookup returns null when no customer matches. The wallet lookup derives a query from the nested `customer.id` property.
+- [CustomerAlreadyExistsException](../../src/main/java/com/project/payflow/common/exception/CustomerAlreadyExistsException.java) extends `RuntimeException` and passes its message to the superclass. [GlobalExceptionHandler](../../src/main/java/com/project/payflow/common/exception/GlobalExceptionHandler.java) maps that specific exception to 409. Spring selects the handler through `@RestControllerAdvice`. The service has no HTTP dependency.
+
+## 6. Rollback experiment
+
+**Question:** If each repository save is already transactional, why does registration need its own transaction?
+
+The service is invoked through a Spring proxy. With the default required propagation, repository calls join the existing service transaction. Without that boundary, the first repository save can commit before the service reaches the wallet save.
+
+| Observation | Service has `@Transactional` | Service annotation removed |
+|---|---|---|
+| Customer save returns | Insert executed, transaction open | Customer committed |
+| Count just before simulated wallet failure | 1 in the same transaction | 1 already committed |
+| Wallet save raises a runtime exception | Service transaction rolls back | Earlier commit survives |
+| Customer count after the exception, before cleanup | 0 | 1 |
+| Observed test outcome | Passed | Failed as expected |
+
+Hibernate needs the generated identity, so the customer INSERT can appear in the log before the method finishes. A flush sends pending SQL to the database. Commit makes changes durable and visible to subsequent reads in other transactions. A transaction can read its own writes before commit. An independent console using PostgreSQL's default isolation cannot see those uncommitted rows.
+
+The experiment also explains why catching and swallowing a locally thrown runtime exception can be dangerous. A normal return allows the proxy to commit if the transaction is still valid. A database or repository failure may already have marked it rollback-only.
+
+**DDIA connection:** The transactions chapter separates atomicity from isolation. Atomicity protects this two-write operation against partial completion. Isolation determines which concurrent changes each request sees. The email race below remains possible even with atomic registration.
+
+## 7. Verification and test coverage
+
+Run with JDK 21 and the configured local development database. The tests perform real database writes.
+
+```sh
+docker compose up -d --wait db
+mvn test
+```
+
+**Verified on 29 December:** Four tests passed with zero failures or errors. The [context test](../../src/test/java/com/project/payflow/PayflowApplicationTests.java) checks application startup. The [registration tests](../../src/test/java/com/project/payflow/customer/CustomerRegistrationTests.java) exercise the service through Spring.
+
+| Registration test | Evidence |
+|---|---|
+| Successful registration | Reads the stored customer name and linked zero balance using JDBC. |
+| Duplicate email | Expects the custom exception and confirms the original customer ID and one wallet remain. |
+| Failed wallet save | A repository spy observes the inserted customer, then throws a simulated data integrity exception. The test verifies the same exception escapes and the customer is absent afterwards. |
+
+The test class deliberately has no enclosing test transaction. Otherwise it could supply the missing transaction during the experiment. Each test uses a random email and deletes its own wallet before its customer during cleanup. A manual query after cleanup cannot distinguish rollback from cleanup. The assertion runs before cleanup.
+
+**Manual Postman checks:** Registration succeeded. Invalid email and blank name returned 400. A sequential duplicate initially returned 500 and returned 409 after the custom handler was wired in. The automated tests do not exercise HTTP routing or response formatting.
+
+For a manual registration, replace the sample email in this query. The left join keeps a customer with a missing wallet visible.
+
+```sql
+SELECT c.id AS customer_id, c.email, w.id AS wallet_id, w.balance
+FROM customer c
+LEFT JOIN wallet w ON w.customer_id = c.id
+WHERE c.email = 'aditi@example.com';
+```
+
+Expect one row with a wallet ID and a balance of 0.00 for a new registration.
+
+## 8. Known concurrency boundary
+
+Two requests can both observe an unused email before either commits. The unique constraint enforces a single customer for that email. If the first request commits, the other insert can fail at PostgreSQL before the custom exception is raised. The current advice handles only the explicit business exception, so the losing request may receive 500.
+
+A future concurrency test should send the same email twice simultaneously and check for one customer, one wallet, one 201 and one 409. Translate only the email uniqueness violation into the duplicate-email response. Other integrity failures require their own diagnosis.
+
+## Next milestone
+
+**Start with the V2 transaction-table design.** Decide how to represent a deposit with only a destination wallet, a withdrawal with only a source wallet and an internal transfer with both. Consider positive amounts and which combinations of wallet IDs should be legal for each type.
+
+The proposed endpoint is `POST /api/v1/wallets/{walletId}/deposits`. No deposit endpoint, financial transaction table or ledger exists yet. Opening an empty wallet creates no movement of funds. A simulated deposit will need a business transaction, a debit to the settlement asset account, a credit to the wallet liability account and a stored balance increase in one database transaction. See the [accounting and concurrency notes](../../src/main/resources/notes/01-database-and-concurrency.md) for the worked examples.

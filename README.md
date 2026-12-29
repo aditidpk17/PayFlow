@@ -2,6 +2,10 @@
 
 PayFlow is a simulated INR wallet and payments backend for exploring how databases keep money movements consistent under concurrent requests and failures. It uses a Spring Boot modular monolith and PostgreSQL. It has no real banking integrations.
 
+## Design documentation
+
+- [Customer registration and wallet creation](docs/architecture/01-customer-registration.md) — API contract, database constraints, transaction flow and rollback experiment.
+
 ## Run locally
 
 Install JDK 21 and Docker with Compose v2. Start Docker and run the commands below from the directory containing [pom.xml](pom.xml). The Maven wrapper is included. PostgreSQL runs in Docker and the Java application runs on your host.
