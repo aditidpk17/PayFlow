@@ -5,6 +5,7 @@ PayFlow is a simulated INR wallet and payments backend for exploring how databas
 ## Design documentation
 
 - [Customer registration and wallet creation](docs/architecture/01-customer-registration.md) — API contract, database constraints, transaction flow and rollback experiment.
+- [Wallet transactions and history](docs/architecture/02-wallet-transactions.md) — deposits, withdrawals, transfers, history queries and concurrency experiments.
 
 ## Run locally
 
@@ -34,11 +35,11 @@ The context test uses the configured database. Keep PostgreSQL running and use a
 
 Stop Spring Boot with Ctrl+C, then run `docker compose down`. The named volume retains the database between runs.
 
-## Planned wallet rules
+## Wallet behaviour
 
 - Each customer has one INR wallet.
-- A transfer records equal debits and credits in an immutable ledger.
-- Stored balances and ledger entries change in the same database transaction.
-- Concurrent withdrawals must never produce a negative balance.
+- Deposits, withdrawals and transfers update balances and save one completed transaction atomically.
+- Transfers lock wallets in customer ID order. History queries use a separate lookup without a write lock.
+- In the double-spending test, two ₹800 withdrawals compete for ₹1,000. One succeeds, one is rejected and ₹200 remains.
 
-A first concurrency experiment will start with ₹100 and submit two simultaneous ₹80 withdrawals. Exactly one should succeed. The final balance should be ₹20, and the ledger should show only the successful withdrawal.
+An immutable double-entry ledger and balance reconciliation are planned for a later milestone.

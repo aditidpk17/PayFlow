@@ -9,4 +9,6 @@ import org.springframework.stereotype.Repository;
 public interface WalletRepository extends JpaRepository<Wallet, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Wallet findWalletByCustomerId(Long customerId);
+
+    Wallet findByCustomerId(Long customerId);
 }

@@ -1,4 +1,12 @@
 package com.project.payflow.transaction.dto;
 
-public record TransactionHistoryResponse() {
-}
+import java.math.BigDecimal;
+import java.time.Instant;
+
+public record TransactionHistoryResponse (
+     Long transactionId,
+     String type,
+     BigDecimal amount,
+     String status,
+     Instant createdAt
+) {}
