@@ -1,5 +1,6 @@
 package com.project.payflow.wallet;
 
+import com.project.payflow.common.exception.InsufficientBalanceException;
 import com.project.payflow.customer.Customer;
 import jakarta.persistence.*;
 import org.hibernate.annotations.CreationTimestamp;
@@ -50,5 +51,15 @@ public class Wallet {
             throw new IllegalArgumentException("Amount must be positive");
         }
         this.balance = this.balance.add(amount);
+    }
+
+    public void debit(BigDecimal amount) {
+        if(amount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Amount must be positive");
+        }
+        if(this.balance.compareTo(amount) < 0) {
+            throw new InsufficientBalanceException("Insufficient balance");
+        }
+        this.balance = this.balance.subtract(amount);
     }
 }
